@@ -32,6 +32,7 @@ typedef struct {
     int                   timeout_ms;
     int                   buffer_size;
     int                   buffer_size_tx;
+    int                 (*crt_bundle_attach)(void *conf);
 } esp_http_client_config_t;
 
 typedef enum {

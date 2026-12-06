@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "nvs_flash.h"
@@ -77,6 +78,7 @@ static bool ota_fetch_config(const char *base_url, const char *screen_name,
          * buffer, esp_http_client can't make progress and silently drops it and
          * every header after it. Must exceed the whole X-Config-State header. */
         .buffer_size_tx = 2048,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) { free(buf); return false; }
@@ -150,6 +152,7 @@ static bool ota_write_app(const char *base_url, const char *screen_name,
         /* Raise TX buffer past the 512-byte default for our request headers —
          * see the note on the config-fetch client above. */
         .buffer_size_tx = 1024,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) { esp_ota_abort(handle); return false; }
