@@ -33,7 +33,7 @@ GPIO 12 (PWR_BUTTON) transitions in lockstep with GPIO 14 on USB-plug events, in
 ### When connected to USB (USB_AWAKE)
 
 - Higher current draw is fine — USB powers everything.
-- USB will charge the battery in the background. Blink the red LED while a USB host is present.
+- USB will charge the battery in the background. On plug-in, blink the red LED three times at 1 Hz. The red LED otherwise means "last WiFi join failed" (steady on; any regime, while awake), not charging — GPIO 14 also asserts on some charge-only ports (observed 2026-12-25).
 - Do **not** deep-sleep — COM must remain connected for re-flashing and debugging.
 - When *transitioning* to USB (plug-in), **do not** change the image. Only swap on button or on schedule.
 - Logging enabled.

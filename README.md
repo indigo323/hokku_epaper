@@ -111,7 +111,7 @@ Hokku loves Pi! If you need to pick one up, the **[hardware guide](docs/hardware
 
 **Two tiny LEDs** on the bottom of the frame:
 
-- **Red** — blinks when a computer is connected over USB. A plain wall charger won't trigger it, though the battery still charges fine either way.
+- **Red** — blinks three times when USB power is connected (some chargers don't trigger it). After that it stays on only when the frame's last attempt to join WiFi failed, until a later attempt succeeds; on battery it can only light while the frame is awake.
 - **Green** — on while the frame is fetching a new photo over WiFi. Off the rest of the time.
 
 ## More Documentation

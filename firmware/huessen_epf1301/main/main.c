@@ -18,7 +18,8 @@
  *   - Sleep duration anchored to server epoch (absolute), not relative-to-now.
  *   - GPIO 14 named USB_HOST_DETECT (renamed from CHG_STATUS): it is a
  *     USB-BC host-detect signal, not pure VBUS-detect. Wall chargers do NOT
- *     trigger it — treated as battery mode, which is fine per spec.
+ *     trigger it — treated as battery mode, which is fine per spec. (Some
+ *     charge-only ports DO assert it — observed 2026-12-25.)
  *   - All RTC state uses RTC_NOINIT_ATTR (not RTC_DATA_ATTR) so counters and
  *     clock offset actually survive esp_restart.
  */
@@ -76,7 +77,7 @@ static const char *TAG = "hokku";
                                   * button source. See docs/hardware_facts.md "USB Detection". */
 #define PIN_BUTTON_2        40   /* Legacy "switch photo" (NOT RTC wake-capable) */
 #define PIN_BUTTON_3        39
-#define PIN_WORK_LED         2   /* Red LED (charge indicator) */
+#define PIN_WORK_LED         2   /* Red LED: plug-in blink + WiFi-join-failed */
 #define PIN_WIFI_LED        38   /* WiFi LED (LEDC PWM) */
 #define PIN_BATT_ADC         5   /* ADC1_CH4, 3.34:1 divider */
 #define PIN_CHG_EN1          4   /* Charger enable (active LOW) */
@@ -958,29 +959,61 @@ static int read_battery_mv(void)
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  Charger Monitor Task — blinks WORK_LED at 1Hz while charging
+ *  Red LED (WORK_LED) status task
+ *
+ *  - USB plug-in: three 1 Hz blinks, then the steady state below.
+ *  - Steady: ON while the most recent WiFi join failed, OFF otherwise.
+ *
+ *  Replaces the old "blink at 1 Hz whenever GPIO 14 is LOW" charging
+ *  indicator. GPIO 14 also goes LOW on at least some charge-only USB ports
+ *  (observed 2026-12-25), so that blink ran on any charger.
+ *
+ *  The WiFi state lives in RTC memory so it survives the esp_restart()
+ *  before every refresh and deep sleep; it is cleared on a cold POR. Only
+ *  the WiFi join counts — a server/download failure leaves it alone.
  * ═══════════════════════════════════════════════════════════════════ */
+
+#define LED_STATE_MAGIC  0x52454431u  /* "RED1" */
+static RTC_NOINIT_ATTR uint32_t led_state_magic;
+static RTC_NOINIT_ATTR uint8_t  wifi_join_failed;
+
+/* Validate the RTC LED state once per boot (garbage after POR). */
+static void led_state_validate(bool cold_por)
+{
+    if (cold_por || led_state_magic != LED_STATE_MAGIC) {
+        wifi_join_failed = 0;
+        led_state_magic  = LED_STATE_MAGIC;
+    }
+}
+
+/* True when this boot itself is a USB plug event (deep-sleep wake on
+ * GPIO 14, or a cold power-on with USB attached). False on the firmware's
+ * own esp_restart()s, so they don't replay the plug-in blink. */
+static bool chg_plug_blink_at_start = false;
 
 static TaskHandle_t chg_monitor_task_handle = NULL;
 
 static void chg_monitor_task(void *arg)
 {
-    bool led_on = false;
+    int  blink_half_periods = 0;   /* remaining on/off half-periods */
+    bool prev_usb = (gpio_get_level(PIN_USB_DETECT) == 0) && !chg_plug_blink_at_start;
+
     while (1) {
-        /* GPIO 14 LOW = USB host enumerated → blink LED as "charging"
-         * indicator. On wall-charger-only (no USB data signaling) GPIO 14
-         * reads HIGH, so LED stays off — same as running on battery. We
-         * can't distinguish "fully-charged-on-USB" from "on-battery" with
-         * this signal alone, so they share behaviour. Spec-acceptable. */
-        int charging = (gpio_get_level(PIN_USB_DETECT) == 0);
-        if (charging) {
-            led_on = !led_on;
-            gpio_set_level(PIN_WORK_LED, led_on ? 1 : 0);
-        } else {
-            gpio_set_level(PIN_WORK_LED, 0);
-            led_on = false;
+        bool usb = (gpio_get_level(PIN_USB_DETECT) == 0);
+        if (usb && !prev_usb && blink_half_periods == 0) {
+            blink_half_periods = 6;    /* on,off ×3 at 500 ms = 3 blinks at 1 Hz */
         }
-        vTaskDelay(pdMS_TO_TICKS(500));  /* 1 Hz blink */
+        prev_usb = usb;
+
+        int level;
+        if (blink_half_periods > 0) {
+            level = (blink_half_periods % 2 == 0) ? 1 : 0;
+            blink_half_periods--;
+        } else {
+            level = wifi_join_failed ? 1 : 0;
+        }
+        gpio_set_level(PIN_WORK_LED, level);
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
@@ -1198,6 +1231,7 @@ static bool perform_refresh(const char *wake_label, int64_t boot_time_us)
     hokku_fetch_result_t res = { .http_status = 0 };   /* 0 = no response */
 
     if (!wifi_connect()) {
+        wifi_join_failed = 1;   /* red LED steady on until a join succeeds */
         ESP_LOGE(TAG, "WiFi connect failed");
         hokku_fetch_outcome_t o = scheduler_apply_fetch(&res, 0, 0);
         if (o.first_failure) {
@@ -1213,6 +1247,7 @@ static bool perform_refresh(const char *wake_label, int64_t boot_time_us)
         log_level_apply(usb_host_present());
         return false;
     }
+    wifi_join_failed = 0;
     gpio_set_level(PIN_WIFI_LED, 1);
 
     char fw_update_ver[48] = {0};
@@ -1427,6 +1462,7 @@ void app_main(void)
      * A true POR means the RTC calibration is gone too — hydrate it from NVS
      * once the flash is up (below). */
     bool cold_por = hokku_state_validate();
+    led_state_validate(cold_por);
 
     /* Install dual-output log hook: serial + RTC ring buffer. Done here,
      * after RTC validation but before any log output, so every message
@@ -1462,6 +1498,7 @@ void app_main(void)
                 /* USB plug: no restart needed, go directly to USB_AWAKE. */
                 pending_action  = ACTION_ENTER_REGIME;
                 last_sleep_mode = LAST_SLEEP_MODE_USB_PLUG;
+                chg_plug_blink_at_start = true;
             } else if (sleep_cause == ESP_SLEEP_WAKEUP_TIMER ||
                        (pins & (1ULL << PIN_BUTTON_1))) {
                 /* Timer or button: restart for clean state before refresh. */
@@ -1519,6 +1556,7 @@ void app_main(void)
     gpio_set_level(PIN_WORK_LED,     0);  /* chg_monitor takes over */
     gpio_set_level(PIN_WIFI_LED,     0);
 
+    if (cold_por) chg_plug_blink_at_start = true;  /* powered on with USB → blink */
     chg_monitor_start();
 
     /* Apply initial log level based on whether USB is present. This
